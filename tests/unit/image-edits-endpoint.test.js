@@ -1,142 +1,53 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+// Adapted from PR #5548 (dinhkarate and claude-chan); expanded for the self-hosted upload boundary.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const mocks=vi.hoisted(()=>({isValidApiKey:vi.fn(),getKeyAccessContext:vi.fn(),extractClientApiKey:vi.fn(),handleImageGeneration:vi.fn()}));
+vi.mock('../../src/sse/services/auth.js',()=>({isValidApiKey:mocks.isValidApiKey}));
+vi.mock('../../src/sse/services/keyAccess.js',()=>({getKeyAccessContext:mocks.getKeyAccessContext,extractClientApiKey:mocks.extractClientApiKey}));
+vi.mock('../../src/sse/handlers/imageGeneration.js',()=>({handleImageGeneration:mocks.handleImageGeneration}));
+const {handleImageEdit,IMAGE_EDIT_LIMITS:LIMITS}=await import('../../src/sse/handlers/imageEdits.js');
+const {POST,OPTIONS}=await import('../../src/app/api/v1/images/edits/route.js');
+const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
+const DATA='data:image/png;base64,'+PNG.toString('base64');
+const base={model:'cx/gpt-image-2',prompt:'make the square blue'};
+const url='http://localhost/v1/images/edits';
+const file=(bytes=PNG,name='a.png')=>new File([bytes],name,{type:'application/octet-stream'});
+const json=(body,headers={})=>new Request(url,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)});
+const multipart=(entries=[],headers={})=>{const form=new FormData();for(const [k,v]of [...Object.entries(base),...entries])form.append(k,v);return new Request(url,{method:'POST',headers,body:form});};
+const forwarded=()=>mocks.handleImageGeneration.mock.calls[0][0];
+beforeEach(()=>{vi.clearAllMocks();mocks.extractClientApiKey.mockReturnValue('ci-only-fake-key');mocks.isValidApiKey.mockResolvedValue(true);mocks.getKeyAccessContext.mockResolvedValue(null);mocks.handleImageGeneration.mockImplementation(async()=>new Response('{}'));});
+afterEach(()=>vi.useRealTimers());
 
-const mocks = vi.hoisted(() => ({
-  extractApiKey: vi.fn(),
-  isValidApiKey: vi.fn(),
-  getSettings: vi.fn(),
-  handleImageGeneration: vi.fn(),
-}));
-
-vi.mock("../../src/sse/services/auth.js", () => ({
-  extractApiKey: mocks.extractApiKey,
-  isValidApiKey: mocks.isValidApiKey,
-}));
-vi.mock("@/lib/localDb", () => ({ getSettings: mocks.getSettings }));
-vi.mock("../../src/sse/handlers/imageGeneration.js", () => ({
-  handleImageGeneration: mocks.handleImageGeneration,
-}));
-
-const { handleImageEdit } = await import("../../src/sse/handlers/imageEdits.js");
-
-const URL_EDITS = "http://localhost/v1/images/edits";
-const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const WEBP = new TextEncoder().encode("RIFF\0\0\0\0WEBPVP8 ");
-const png = (name = "a.png") => new File([PNG], name, { type: "image/png" });
-const multipart = (entries, headers = {}) => {
-  const form = new FormData();
-  entries.forEach(([key, value]) => form.append(key, value));
-  return new Request(URL_EDITS, { method: "POST", body: form, headers });
-};
-const json = (body) => new Request(URL_EDITS, {
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(body),
-});
-const forwarded = () => mocks.handleImageGeneration.mock.calls[0][0];
-const base = [["model", "cx/gpt-image-2"], ["prompt", "make it blue"]];
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  mocks.getSettings.mockResolvedValue({});
-  mocks.handleImageGeneration.mockResolvedValue(new Response("{}"));
-});
-
-describe("POST /v1/images/edits", () => {
-  it("turns a multipart upload into a generations request", async () => {
-    await handleImageEdit(multipart([...base, ["n", "1"], ["size", "1024x1024"], ["image", png()]], { authorization: "Bearer k" }));
-    const request = forwarded();
-    expect(request.url).toBe(URL_EDITS);
-    expect(request.headers.get("content-type")).toBe("application/json");
-    expect(request.headers.get("authorization")).toBe("Bearer k");
-    expect(await request.json()).toEqual({
-      model: "cx/gpt-image-2",
-      prompt: "make it blue",
-      n: 1,
-      size: "1024x1024",
-      image: `data:image/png;base64,${Buffer.from(PNG).toString("base64")}`,
-    });
-  });
-
-  it("sends several uploads as images[]", async () => {
-    await handleImageEdit(multipart([...base, ["image[]", png("a.png")], ["image[]", new File([WEBP], "b.webp")]]));
-    const body = await forwarded().json();
-    expect(body.image).toBeUndefined();
-    expect(body.images).toHaveLength(2);
-    expect(body.images[1]).toMatch(/^data:image\/webp;base64,/);
-  });
-
-  it("ignores the claimed content type and rejects non-image bytes", async () => {
-    const response = await handleImageEdit(multipart([...base, ["image", new File(["<svg onload=x>"], "a.png", { type: "image/png" })]]));
-    expect(response.status).toBe(400);
-    expect(mocks.handleImageGeneration).not.toHaveBeenCalled();
-  });
-
-  it("rejects a string in a multipart image field instead of fetching it", async () => {
-    const response = await handleImageEdit(multipart([...base, ["image", "http://169.254.169.254/latest"]]));
-    expect(response.status).toBe(400);
-    expect(mocks.handleImageGeneration).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["multipart", () => multipart([...base, ["image", png()], ["mask", png("mask.png")]])],
-    ["json", () => json({ prompt: "x", image: "data:image/png;base64,AA", mask: "data:image/png;base64,AA" })],
-  ])("rejects a mask in %s instead of ignoring it", async (_, build) => {
-    const response = await handleImageEdit(build());
-    expect(response.status).toBe(400);
-    expect(mocks.handleImageGeneration).not.toHaveBeenCalled();
-  });
-
-  it("requires an image", async () => {
-    const response = await handleImageEdit(multipart(base));
-    expect(response.status).toBe(400);
-    expect(mocks.handleImageGeneration).not.toHaveBeenCalled();
-  });
-
-  it("limits the number of uploads", async () => {
-    const response = await handleImageEdit(multipart([...base, ...Array.from({ length: 17 }, () => ["image[]", png()])]));
-    expect(response.status).toBe(400);
-  });
-
-  it("rejects an oversized image file", async () => {
-    const big = new File([PNG, new Uint8Array(25 * 1024 * 1024)], "big.png");
-    const response = await handleImageEdit(multipart([...base, ["image", big]]));
-    expect(response.status).toBe(413);
-  });
-
-  it("rejects an oversized request before reading it", async () => {
-    const request = multipart([...base, ["image", png()]]);
-    const formData = vi.spyOn(request, "formData");
-    const oversized = new Proxy(request, {
-      get: (target, key) => key === "headers"
-        ? new Headers({ "content-length": String(101 * 1024 * 1024), "content-type": "multipart/form-data" })
-        : Reflect.get(target, key).bind?.(target) ?? Reflect.get(target, key),
-    });
-    const response = await handleImageEdit(oversized);
-    expect(response.status).toBe(413);
-    expect(formData).not.toHaveBeenCalled();
-  });
-
-  it("rejects a missing or invalid API key before reading the upload", async () => {
-    mocks.getSettings.mockResolvedValue({ requireApiKey: true });
-    mocks.extractApiKey.mockReturnValue(null);
-    expect((await handleImageEdit(multipart([...base, ["image", png()]]))).status).toBe(401);
-    mocks.extractApiKey.mockReturnValue("bad");
-    mocks.isValidApiKey.mockResolvedValue(false);
-    expect((await handleImageEdit(multipart([...base, ["image", png()]]))).status).toBe(401);
-    expect(mocks.handleImageGeneration).not.toHaveBeenCalled();
-  });
-
-  it("accepts the OpenAI JSON shape", async () => {
-    await handleImageEdit(json({ model: "m", prompt: "x", images: [{ image_url: "https://x/a.png" }, { image_url: "data:image/png;base64,AA" }] }));
-    expect((await forwarded().json()).images).toEqual(["https://x/a.png", "data:image/png;base64,AA"]);
-  });
-
-  it("rejects JSON file_id references", async () => {
-    expect((await handleImageEdit(json({ prompt: "x", images: [{ file_id: "f" }] }))).status).toBe(400);
-  });
-
-  it("reports malformed bodies", async () => {
-    const response = await handleImageEdit(new Request(URL_EDITS, { method: "POST", body: "{", headers: { "content-type": "application/json" } }));
-    expect(response.status).toBe(400);
-  });
+describe('image edit upload boundary',()=>{
+ it('exports a real POST route and CORS OPTIONS',async()=>{expect(OPTIONS().headers.get('Access-Control-Allow-Methods')).toBe('POST, OPTIONS');expect((await POST(json({...base,image:DATA}))).status).toBe(200);});
+ it('normalizes a single multipart file and numeric options',async()=>{
+  const result=await handleImageEdit(multipart([['image',file()],['n','1'],['output_compression','80']]));expect(result.status).toBe(200);
+  const request=forwarded();expect(request.headers.get('content-type')).toBe('application/json');expect(request.headers.get('authorization')).toBe('Bearer ci-only-fake-key');expect(await request.json()).toEqual({...base,n:1,output_compression:80,image:DATA});
+ });
+ it('preserves multiple ordered image[] uploads',async()=>{await handleImageEdit(multipart([['image[]',file()],['image[]',file(PNG,'b.png')]]));const body=await forwarded().json();expect(body.image).toBeUndefined();expect(body.images).toEqual([DATA,DATA]);});
+ it.each(['image','images','image[]','images[]'])('supports multipart field %s',async(field)=>{expect((await handleImageEdit(multipart([[field,file()]]))).status).toBe(200);});
+ it('preserves OpenAI JSON reference shapes and canonical edits usage URL',async()=>{const request=new Request('http://localhost/api/v1/images/edits?response_format=binary&key=ci-only-fake-key',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...base,images:[{image_url:DATA},{image_url:{url:'https://example.com/reference.png'}}],n:'1',output_compression:'90'})});expect((await handleImageEdit(request)).status).toBe(200);expect(forwarded().url).toBe('http://localhost/v1/images/edits?response_format=binary');expect(await forwarded().json()).toEqual({...base,images:[DATA,'https://example.com/reference.png'],n:1,output_compression:90});});
+ it.each([null,'invalid'])('rejects missing/invalid keys before opening the body stream (%s)',async(key)=>{mocks.extractClientApiKey.mockReturnValue(key);mocks.isValidApiKey.mockResolvedValue(false);const r=multipart([['image',file()]]);const spy=vi.spyOn(r.body,'getReader');expect((await handleImageEdit(r)).status).toBe(401);expect(spy).not.toHaveBeenCalled();expect(r.bodyUsed).toBe(false);expect(mocks.handleImageGeneration).not.toHaveBeenCalled();});
+ it('rejects expired/over-quota keys before reading',async()=>{mocks.getKeyAccessContext.mockResolvedValue({denied:new Response('{}',{status:429})});const r=json({...base,image:DATA});expect((await handleImageEdit(r)).status).toBe(429);expect(r.bodyUsed).toBe(false);});
+ it.each(['mask','file_id'])('rejects unsupported multipart %s even if empty',async(field)=>{expect((await handleImageEdit(multipart([['image',file()],[field,'']]))).status).toBe(400);});
+ it.each(['mask','file_id'])('rejects unsupported JSON %s even if null',async(field)=>{expect((await handleImageEdit(json({...base,image:DATA,[field]:null}))).status).toBe(400);});
+ it('rejects file_id nested in JSON references',async()=>{expect((await handleImageEdit(json({...base,images:[{image_url:DATA,file_id:''}]}))).status).toBe(400);});
+ it.each(['<svg onload="x"/>','MZ executable','plain text','PK archive'])('rejects active/non-raster bytes %s',async(text)=>{expect((await handleImageEdit(multipart([['image',new File([text],'claimed.png',{type:'image/png'})]]))).status).toBe(400);});
+ it('rejects a signature-only truncated PNG',async()=>{expect((await handleImageEdit(multipart([['image',file(PNG.subarray(0,8))]]))).status).toBe(400);});
+ it('rejects PNG trailing executable content',async()=>{expect((await handleImageEdit(multipart([['image',file(Buffer.concat([PNG,Buffer.from('MZ')]))]]))).status).toBe(400);});
+ it('uses actual bytes rather than the upload MIME or filename',async()=>{expect((await handleImageEdit(multipart([['image',new File([PNG],'not-a-picture.txt',{type:'text/plain'})]]))).status).toBe(200);});
+ it('rejects string URL values in multipart image fields',async()=>{expect((await handleImageEdit(multipart([['image','https://example.com/image.png']]))).status).toBe(400);});
+ it.each(['file:///tmp/a.png','ftp://example.com/a.png','https://user:pass@example.com/a.png','data:image/svg+xml;base64,PHN2Zy8+','data:image/png;base64,%%%','data:image/png;base64,AA=='])('rejects invalid or unsupported JSON references: %s',async(image)=>{expect((await handleImageEdit(json({...base,image}))).status).toBe(400);});
+ it('rejects a data URL MIME mismatch',async()=>{expect((await handleImageEdit(json({...base,image:DATA.replace('image/png','image/jpeg')}))).status).toBe(400);});
+ it.each([{}, {...base}, {image:DATA,prompt:'x'}, {image:DATA,model:'x'}, {...base,image:null}])('requires image/model/prompt (%j)',async(body)=>{expect((await handleImageEdit(json(body))).status).toBe(400);});
+ it.each([['n','no'],['n',0],['n',5],['n',1.1],['output_compression',101],['output_compression',''],['output_compression',{}]])('rejects invalid numeric option %s=%j',async(k,v)=>{expect((await handleImageEdit(json({...base,image:DATA,[k]:v}))).status).toBe(400);});
+ it('rejects unknown file fields and duplicate options',async()=>{expect((await handleImageEdit(multipart([['image',file()],['attachment',file()]]))).status).toBe(400);expect((await handleImageEdit(multipart([['image',file()],['n','1'],['n','2']]))).status).toBe(400);});
+ it('limits multipart and JSON image counts',async()=>{expect((await handleImageEdit(multipart(Array.from({length:5},()=>['image[]',file()])))).status).toBe(400);expect((await handleImageEdit(json({...base,images:Array(5).fill(DATA)}))).status).toBe(400);});
+ it('rejects oversized per-image multipart and data URLs',async()=>{const large=Buffer.alloc(LIMITS.imageBytes+1);expect((await handleImageEdit(multipart([['image',file(large)]]))).status).toBe(413);expect((await handleImageEdit(json({...base,image:'data:image/png;base64,'+large.toString('base64')}))).status).toBe(413);});
+ it('rejects declared oversized and invalid lengths before stream access',async()=>{for(const [value,status]of [[String(LIMITS.requestBytes+1),413],['-1',400],['x',400]]){const r=json({...base,image:DATA},{'content-length':value});const spy=vi.spyOn(r.body,'getReader');expect((await handleImageEdit(r)).status).toBe(status);expect(spy).not.toHaveBeenCalled();}});
+ it('bounds chunked/no-Content-Length bodies and cancels at the actual byte limit',async()=>{let chunks=0;const cancel=vi.fn();const stream=new ReadableStream({pull(c){chunks++;c.enqueue(new Uint8Array(1024*1024));},cancel});const r=new Request(url,{method:'POST',headers:{'content-type':'application/json'},body:stream,duplex:'half'});expect(r.headers.get('content-length')).toBeNull();expect((await handleImageEdit(r)).status).toBe(413);expect(chunks).toBeLessThanOrEqual(26);expect(cancel).toHaveBeenCalled();expect(mocks.handleImageGeneration).not.toHaveBeenCalled();});
+ it('also enforces the real byte count when Content-Length understates it',async()=>{const stream=new ReadableStream({start(c){c.enqueue(new Uint8Array(LIMITS.requestBytes+1));c.close();}});expect((await handleImageEdit(new Request(url,{method:'POST',headers:{'content-type':'application/json','content-length':'1'},body:stream,duplex:'half'}))).status).toBe(413);});
+ it('times out a stalled upload without parsing it',async()=>{vi.useFakeTimers();const r=new Request(url,{method:'POST',headers:{'content-type':'application/json'},body:new ReadableStream({}),duplex:'half'});const response=handleImageEdit(r);await vi.advanceTimersByTimeAsync(LIMITS.readTimeoutMs+1);expect((await response).status).toBe(408);});
+ it('bounds concurrent upload normalization and releases the slots',async()=>{let release;const wait=new Promise(r=>{release=r;});mocks.handleImageGeneration.mockImplementation(async()=>{await wait;return new Response('{}');});const first=handleImageEdit(json({...base,image:DATA}));const second=handleImageEdit(json({...base,image:DATA}));await vi.waitFor(()=>expect(mocks.handleImageGeneration).toHaveBeenCalledTimes(2));const third=json({...base,image:DATA});expect((await handleImageEdit(third)).status).toBe(429);expect(third.bodyUsed).toBe(false);release();await Promise.all([first,second]);expect((await handleImageEdit(json({...base,image:DATA}))).status).toBe(200);});
+ it.each(['{','[]','null','1'])('rejects malformed/non-object JSON %s',async(raw)=>{expect((await handleImageEdit(new Request(url,{method:'POST',headers:{'content-type':'application/json'},body:raw}))).status).toBe(400);});
+ it('rejects malformed multipart and unsupported media types',async()=>{expect((await handleImageEdit(new Request(url,{method:'POST',headers:{'content-type':'multipart/form-data; boundary=missing'},body:'broken'}))).status).toBe(400);expect((await handleImageEdit(new Request(url,{method:'POST',headers:{'content-type':'text/plain'},body:'text'}))).status).toBe(415);});
 });

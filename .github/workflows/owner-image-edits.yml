@@ -1,0 +1,78 @@
+name: Self-hosted image edits build
+on:
+  push:
+    branches: [feat/images-edits-0.6.5]
+permissions:
+  contents: read
+concurrency:
+  group: owner-image-edits-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.18.0
+      - name: Install only on runner (no production secrets)
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund
+          npm --prefix tests install --ignore-scripts --no-audit --no-fund
+          npm --prefix cli install --ignore-scripts --no-audit --no-fund
+          mkdir -p dist
+      - name: Lint new endpoint and tests
+        run: npx --no-install eslint src/sse/handlers/imageEdits.js src/app/api/v1/images/edits/route.js tests/unit/image-edits-*.test.js
+      - name: Require all new boundary and routing tests to pass
+        working-directory: tests
+        run: npx --no-install vitest run unit/image-edits-endpoint.test.js unit/image-edits-routing.test.js --maxWorkers=2 --reporter=json --outputFile=../dist/edits-tests.json
+      - name: Compare non-live suite with clean official 0.6.5
+        shell: bash
+        run: |
+          mkdir -p .ci-baseline
+          git archive e6214d74f5830fb8f2301cdf449d471031f0e154 | tar -x -C .ci-baseline
+          ln -s ../node_modules .ci-baseline/node_modules
+          ln -s ../../tests/node_modules .ci-baseline/tests/node_modules
+          set +e
+          (cd .ci-baseline/tests && node ../../tests/node_modules/vitest/vitest.mjs run unit --maxWorkers=2 --reporter=json --outputFile=../../dist/baseline-tests.json) >dist/baseline-tests.log 2>&1
+          base_exit=$?
+          (cd tests && npx --no-install vitest run unit --maxWorkers=2 --reporter=json --outputFile=../dist/current-tests.json) >dist/current-tests.log 2>&1
+          current_exit=$?
+          set -e
+          test -s dist/baseline-tests.json
+          test -s dist/current-tests.json
+          node scripts/owner/compare-tests.mjs dist/baseline-tests.json dist/current-tests.json
+          echo "Baseline exit=$base_exit; current exit=$current_exit; exact failure comparison passed"
+          rm -rf .ci-baseline
+      - name: Build official CLI layout with self-use version and provenance
+        run: |
+          node -e 'const fs=require("fs");fs.writeFileSync("cli/own-build.json",JSON.stringify({kind:"self-hosted-image-edits",commit:process.env.GITHUB_SHA,repository:process.env.GITHUB_REPOSITORY,run:process.env.GITHUB_RUN_ID,baseline:"e6214d74f5830fb8f2301cdf449d471031f0e154",sourcePR:5548,sourcePRHead:"03753fde62338efacf83deb9c8ecd18f651a110a",node:process.version,platform:process.platform,arch:process.arch},null,2))'
+          npm --prefix cli run build
+          test -f cli/app/.next-cli-build/server/app/api/v1/images/edits/route.js
+          test -f cli/app/custom-server.js
+          (cd cli && npm pack --ignore-scripts --pack-destination ../dist)
+          npm install --global --ignore-scripts --omit=dev --no-audit --no-fund --prefix "$RUNNER_TEMP/owner-installed" ./dist/9router-0.6.5-wjg.edits.1.tgz
+      - name: Smoke test the exact installed production artifact
+        run: python3 scripts/owner/smoke-bundle.py "$RUNNER_TEMP/owner-installed/lib/node_modules/9router"
+      - name: Package installed Linux x64 program and reproducibility metadata
+        run: |
+          tar -C "$RUNNER_TEMP/owner-installed/lib/node_modules" -czf dist/9router-linux-x64-node24.tar.gz 9router
+          cp cli/own-build.json dist/provenance.json
+          cp package-lock.json dist/root-package-lock.json
+          cp tests/package-lock.json dist/tests-package-lock.json
+          cp cli/package-lock.json dist/cli-package-lock.json
+          (cd dist && sha256sum *.tgz *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: owner-image-edits-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error

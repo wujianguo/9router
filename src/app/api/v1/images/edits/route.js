@@ -1,3 +1,5 @@
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 import { handleImageEdit } from "@/sse/handlers/imageEdits.js";
 
 export async function OPTIONS() {
