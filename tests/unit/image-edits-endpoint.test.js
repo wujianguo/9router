@@ -18,7 +18,7 @@ beforeEach(()=>{vi.clearAllMocks();mocks.extractClientApiKey.mockReturnValue('ci
 afterEach(()=>vi.useRealTimers());
 
 describe('image edit upload boundary',()=>{
- it('exports a real POST route and CORS OPTIONS',async()=>{expect(OPTIONS().headers.get('Access-Control-Allow-Methods')).toBe('POST, OPTIONS');expect((await POST(json({...base,image:DATA}))).status).toBe(200);});
+ it('exports a real POST route and CORS OPTIONS',async()=>{expect((await OPTIONS()).headers.get('Access-Control-Allow-Methods')).toBe('POST, OPTIONS');expect((await POST(json({...base,image:DATA}))).status).toBe(200);});
  it('normalizes a single multipart file and numeric options',async()=>{
   const result=await handleImageEdit(multipart([['image',file()],['n','1'],['output_compression','80']]));expect(result.status).toBe(200);
   const request=forwarded();expect(request.headers.get('content-type')).toBe('application/json');expect(request.headers.get('authorization')).toBe('Bearer ci-only-fake-key');expect(await request.json()).toEqual({...base,n:1,output_compression:80,image:DATA});
