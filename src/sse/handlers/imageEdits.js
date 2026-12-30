@@ -182,6 +182,7 @@ export async function handleImageEdit(request) {
   try {
     const type=(request.headers.get("content-type")||"").toLowerCase();
     if (!type.startsWith("multipart/form-data;") && !/^application\/json(?:;|$)/.test(type)) throw new ImageEditError(415,"Use multipart/form-data or application/json");
+    if (request.headers.get("content-encoding") && request.headers.get("content-encoding") !== "identity") throw new ImageEditError(415,"Compressed uploads are not supported");
     const raw=await readBounded(request);
     const parsed=type.startsWith("multipart/form-data;") ? await parseMultipart(request,raw) : parseJson(raw);
     if (!parsed.images.length) throw badRequest("Missing required field: image");
